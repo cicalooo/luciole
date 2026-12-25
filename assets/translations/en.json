@@ -961,8 +961,8 @@
       "measuring-size": "Measuring size…",
       "paused": "Paused",
       "preparing": "Preparing…",
-      "queued": "Queued",
       "publishing-output": "Publishing output…",
+      "queued": "Queued",
       "reading-archive": "Reading archive…",
       "undoing-creation": "Undoing creation…",
       "writing-device": "Writing to device…"

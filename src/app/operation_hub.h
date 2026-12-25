@@ -123,9 +123,7 @@ private:
   std::function<void(OperationJob&)> m_finished;
 };
 
-// The application's file jobs. Each job keeps running when its page closes; JobRouting picks the page that shows
-// it. The hub drops a job once it is idle and nobody holds it, keeping each page's newest transfer for retry and
-// its report.
+// The first source's name plus a count of the rest, for a queued row.
 inline std::string queuedItemLabel(const std::vector<luciole::Location>& sources) {
   if (sources.empty()) {
     return {};
@@ -137,6 +135,9 @@ inline std::string queuedItemLabel(const std::vector<luciole::Location>& sources
   return label;
 }
 
+// The application's file jobs. Each job keeps running when its page closes; JobRouting picks the page that shows
+// it. The hub drops a job once it is idle and nobody holds it, keeping each page's newest transfer for retry and
+// its report.
 class OperationHub {
 public:
   // A page that shows the jobs it owns. BrowserPage implements it.
