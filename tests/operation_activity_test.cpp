@@ -1407,8 +1407,10 @@ namespace {
       auto c = queuedTransfer(workspace, {fixture.at("epsilon")}, fixture.at("destination"));
       unsigned idleCalls = 0;
       b->whenIdle([&](OperationJob&) { ++idleCalls; });
+      const auto changes = workspace.owner.changes;
       TEST_CHECK(workspace.hub.cancelActivity(b->id()));
       TEST_CHECK(idleCalls == 1 && !b->queued() && !b->pending());
+      TEST_CHECK(workspace.owner.changes > changes);
       resolveSkip(*a);
       pump.until([&] {
         return c->started()

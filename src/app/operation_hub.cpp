@@ -956,6 +956,8 @@ bool OperationHub::cancelActivity(luciole::JobId id) {
     return false;
   }
   job->cancel();
+  // A queued job has no service run to report the change.
+  notifyActivity();
   return true;
 }
 
