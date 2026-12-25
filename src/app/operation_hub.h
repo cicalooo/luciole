@@ -94,10 +94,10 @@ public:
   bool resolve(std::uint64_t id, luciole::TransferConflictChoice choice, bool applyToAll = false);
   // True the first time it is called after a run ends: the owner reports each outcome once.
   bool takeResult() { return !std::exchange(m_resultTaken, true); }
-  // Runs `callback` once the current run ends, or when the hub goes away first. A job whose run already
-  // ended (including a queued starter that failed before the caller could register) fires it now.
+  // Runs `callback` once the current or next run ends, or when the hub goes away first. A queued starter that
+  // failed before the caller could register has no run left, so it fires now.
   void whenIdle(std::function<void(OperationJob&)> callback) {
-    if ((m_started || m_ran) && !m_running && !pending()) {
+    if (m_startFailed) {
       callback(*this);
       return;
     }

@@ -1445,6 +1445,27 @@ namespace {
       TEST_CHECK(fs::exists(fixture.root / "destination/iota"));
     }
 
+    // Registering late: a failed start reports at once, a job between two runs waits for the next one.
+    {
+      Fixture fixture;
+      Workspace workspace;
+      unsigned idleCalls = 0;
+      const auto bad = queuedTransfer(workspace, {}, fixture.at("destination"));
+      bad->whenIdle([&](OperationJob&) { ++idleCalls; });
+      TEST_CHECK(idleCalls == 1);
+      const auto job = workspace.hub.create<luciole::CreateService>(workspace.page, JobScope::Page);
+      auto& creator = job->service<luciole::CreateService>();
+      TEST_CHECK(creator.prepare(fixture.at("destination"), luciole::CreateKind::Folder));
+      pump.until([&] { return !creator.busy(); });
+      job->whenIdle([&](OperationJob&) {
+        ++idleCalls;
+        TEST_CHECK(fs::exists(fixture.root / "destination/folder"));
+      });
+      TEST_CHECK(idleCalls == 1 && creator.create("folder"));
+      pump.until([&] { return !creator.busy(); });
+      TEST_CHECK(idleCalls == 2);
+    }
+
     // Page scope: a page-scoped queued job whose page leaves never starts; the Follow job behind it runs.
     {
       Fixture fixture;
