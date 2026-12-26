@@ -101,7 +101,10 @@ void TransferController::pasteInto(const luciole::ActionRequest& request) {
 void TransferController::paste(
     const luciole::ActionRequest& request, luciole::ActionScope scope, luciole::Location destination
 ) {
-  m_pendingFilePaste = true;
+  // The clipboard still has to answer the previous paste.
+  if (std::exchange(m_pendingFilePaste, true)) {
+    return;
+  }
   const std::weak_ptr<int> lifetime = m_lifetime;
   m_page.clipboard().requestFiles([this, lifetime, request, scope, destination = std::move(destination)](
                                       std::optional<luciole::ClipboardFiles> selection
@@ -194,18 +197,19 @@ void TransferController::transfer(
 
 std::shared_ptr<OperationJob> TransferController::start(luciole::TransferRequest request) {
   const auto action = request.action;
-  const auto item = queuedItemLabel(request.sources);
+  auto sources = request.sources;
+  const auto destination = request.destination;
   auto job = m_page.jobs().createQueued<luciole::TransferService>(
       JobScope::Follow, [request = std::move(request)](luciole::TransferService& service) mutable {
         return service.start(std::move(request));
       }
   );
-  job->setQueuedTitle(
+  job->describeQueued(
       action == luciole::TransferAction::Copy       ? i18n::tr("jobs.kind.copy")
           : action == luciole::TransferAction::Move ? i18n::tr("jobs.kind.move")
-                                                    : i18n::tr("jobs.kind.create-links")
+                                                    : i18n::tr("jobs.kind.create-links"),
+      std::move(sources), {destination}
   );
-  job->setQueuedItem(item);
   return job;
 }
 
@@ -270,14 +274,14 @@ void TransferController::trashDrop(
     finish(false);
     return;
   }
-  const auto item = queuedItemLabel(payload.locations);
-  const auto job = m_page.jobs().createQueued<luciole::TrashService>(
-      JobScope::Follow, [sources = std::move(payload.locations)](luciole::TrashService& service) mutable {
-        return service.prepare(std::move(sources));
-      }
-  );
-  job->setQueuedTitle(i18n::tr("jobs.kind.move-to-trash"));
-  job->setQueuedItem(item);
+  auto places = payload.locations;
+  const auto job = m_page.jobs().create<luciole::TrashService>();
+  if (!job->service<luciole::TrashService>().prepare(std::move(payload.locations))) {
+    finish(false);
+    return;
+  }
+  job->describeQueued(i18n::tr("jobs.kind.move-to-trash"), std::move(places));
+  m_page.jobs().enqueue<luciole::TrashService>(job, [](luciole::TrashService& service) { return service.trash(); });
   // whenFinished waits through preparation; only a drop whose every item reached Trash acknowledges success, and
   // source removal belongs to the Trash backend.
   job->whenFinished([finish = std::move(finish)](OperationJob& done) {
@@ -330,8 +334,7 @@ void TransferController::extractedDrop(
       JobScope::Follow,
       [source, target](luciole::ArchiveService& service) { return service.extract(source, target, {}, nullptr); }
   );
-  job->setQueuedTitle(i18n::tr("jobs.kind.extract"));
-  job->setQueuedItem(queuedItemLabel({source}));
+  job->describeQueued(i18n::tr("jobs.kind.extract"), {source}, {target});
   job->whenIdle([finish = std::move(finish)](OperationJob& done) {
     const auto& archives = done.service<luciole::ArchiveService>();
     finish(!archives.error().has_value() && !archives.results().empty());
@@ -911,15 +914,14 @@ std::shared_ptr<OperationJob> TransferController::startPayloadTransfer(
       m_page.actionError(i18n::tr("transfer.error.trash-source"));
       return nullptr;
     }
-    const auto item = queuedItemLabel(payload.locations);
+    auto places = payload.locations;
     auto job = m_page.jobs().createQueued<luciole::RestoreService>(
         JobScope::Follow,
         [sources = std::move(payload.locations), destination](luciole::RestoreService& service) mutable {
           return service.move(std::move(sources), destination);
         }
     );
-    job->setQueuedTitle(i18n::tr("jobs.kind.move-out-trash"));
-    job->setQueuedItem(item);
+    job->describeQueued(i18n::tr("jobs.kind.move-out-trash"), std::move(places), {destination});
     m_page.setActionMessage({});
     return job;
   }

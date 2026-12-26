@@ -372,7 +372,7 @@ void BrowserPage::jobChanged(OperationJob& job) {
       m_sidebar.refreshTrashAvailabilityAfterJob(job.id());
       m_diskUsageController.onTrashFinished(job.id());
     }
-  } else if (job.kind() == JobKind::Restore && !job.service<luciole::RestoreService>().busy()) {
+  } else if (job.kind() == JobKind::Restore && job.ran() && !job.running()) {
     m_sidebar.refreshTrashAvailabilityAfterJob(job.id());
   }
   m_browserDirty = true;

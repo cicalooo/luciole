@@ -1345,33 +1345,238 @@ namespace {
     TEST_CHECK(!workspace.hub.cancelActivity(999999));
     TEST_CHECK(!workspace.hub.activityReport(999999));
   }
-  void queuedSerialDispatch(Pump& pump) {
-    const auto queuedTransfer = [](Workspace& workspace, std::vector<luciole::Location> sources,
-                                   luciole::Location destination, JobScope scope = JobScope::Follow) {
-      const auto item = queuedItemLabel(sources);
-      auto job = workspace.hub.createQueued<luciole::TransferService>(
-          workspace.page, scope,
-          [request = luciole::TransferRequest{
-               std::move(sources), std::move(destination), luciole::TransferAction::Copy
-           }](luciole::TransferService& service) mutable { return service.start(std::move(request)); }
-      );
-      job->setQueuedItem(item);
-      return job;
-    };
-    // A first job parked on its conflict gate blocks the serial slot deterministically.
-    const auto parkedFirst = [&](Pump& pump, Fixture& fixture, Workspace& workspace, const std::string& name) {
-      fixture.write(name);
-      fixture.write("destination/" + name);
-      auto job = queuedTransfer(workspace, {fixture.at(name)}, fixture.at("destination"));
-      TEST_CHECK(job->started() && !job->queued());
-      pump.until([&] { return job->service<luciole::TransferService>().conflict().has_value(); });
-      return job;
-    };
-    const auto resolveSkip = [](OperationJob& job) {
-      auto& service = job.service<luciole::TransferService>();
-      TEST_CHECK(service.resolve(service.conflict()->id, luciole::TransferConflictChoice::Skip));
-    };
+  std::shared_ptr<OperationJob> queuedTransfer(
+      Workspace& workspace, std::vector<luciole::Location> sources, const luciole::Location& destination,
+      JobScope scope = JobScope::Follow, std::optional<luciole::TabId> page = std::nullopt
+  ) {
+    auto job = workspace.hub.createQueued<luciole::TransferService>(
+        page.value_or(workspace.page), scope,
+        [request = luciole::TransferRequest{sources, destination, luciole::TransferAction::Copy}](
+            luciole::TransferService& service
+        ) mutable { return service.start(std::move(request)); }
+    );
+    job->describeQueued("Copy files", std::move(sources), {destination});
+    return job;
+  }
+  std::shared_ptr<OperationJob> queuedTrash(Workspace& workspace, const luciole::Location& source) {
+    auto job = workspace.hub.create<luciole::TrashService>(workspace.page);
+    TEST_CHECK(job->service<luciole::TrashService>().prepare({source}));
+    workspace.hub.enqueue<luciole::TrashService>(job, [](luciole::TrashService& service) { return service.trash(); });
+    return job;
+  }
+  // A first job parked on its conflict gate holds up the queue deterministically.
+  std::shared_ptr<OperationJob>
+  parkedFirst(Pump& pump, const Fixture& fixture, Workspace& workspace, const std::string& name) {
+    fixture.write(name);
+    fixture.write("destination/" + name);
+    auto job = queuedTransfer(workspace, {fixture.at(name)}, fixture.at("destination"));
+    TEST_CHECK(job->started() && !job->queued());
+    pump.until([&] { return job->service<luciole::TransferService>().conflict().has_value(); });
+    return job;
+  }
+  void answer(OperationJob& job, luciole::TransferConflictChoice choice) {
+    auto& service = job.service<luciole::TransferService>();
+    TEST_CHECK(service.resolve(service.conflict()->id, choice));
+  }
+  void resolveSkip(OperationJob& job) { answer(job, luciole::TransferConflictChoice::Skip); }
 
+  // A parked job holds up its own page only.
+  void queuePerPage(Pump& pump) {
+    Fixture fixture;
+    fixture.write("beta");
+    Workspace workspace;
+    const auto other = workspace.model.addTab(workspace.window);
+    Owner otherOwner;
+    workspace.hub.attach(other, otherOwner);
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto elsewhere =
+        queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"), JobScope::Follow, other);
+    TEST_CHECK(elsewhere->started() && !elsewhere->queued());
+    pump.until([&] { return !elsewhere->running(); });
+    TEST_CHECK(fs::exists(fixture.root / "destination/beta") && parked->conflict());
+    resolveSkip(*parked);
+    pump.until([&] { return !parked->running(); });
+    workspace.hub.detach(other);
+  }
+  // A job started outside the queue holds it up too, as Retry, Compress and permanent deletion do.
+  void queueWaitsForUnqueuedJob(Pump& pump) {
+    Fixture fixture;
+    for (const auto* name : {"alpha", "beta", "destination/alpha"}) {
+      fixture.write(name);
+    }
+    Workspace workspace;
+    const auto direct = workspace.hub.create<luciole::TransferService>(workspace.page);
+    TEST_CHECK(direct->service<luciole::TransferService>().start(
+        {{fixture.at("alpha")}, fixture.at("destination"), luciole::TransferAction::Copy}
+    ));
+    pump.until([&] { return direct->conflict().has_value(); });
+    const auto waiting = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"));
+    TEST_CHECK(waiting->queued() && !waiting->started());
+    resolveSkip(*direct);
+    pump.until([&] { return waiting->started() && !waiting->running(); });
+    TEST_CHECK(fs::exists(fixture.root / "destination/beta"));
+  }
+  void queueWaitsForUndo(Pump& pump) {
+    Fixture fixture;
+    fixture.write("alpha");
+    fixture.write("beta");
+    Workspace workspace;
+    const auto copy = queuedTransfer(workspace, {fixture.at("alpha")}, fixture.at("destination"));
+    pump.until([&] { return !copy->running() && workspace.hub.canUndo(); });
+    TEST_CHECK(workspace.hub.replayHistory(workspace.page, false));
+    const auto waiting = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"));
+    TEST_CHECK(waiting->queued() && !waiting->started());
+    pump.until([&] {
+      TEST_CHECK(!waiting->started() || !workspace.hub.historyReplayBusy());
+      return waiting->started() && !waiting->running();
+    });
+    TEST_CHECK(!fs::exists(fixture.root / "destination/alpha") && fs::exists(fixture.root / "destination/beta"));
+  }
+  // Moving to Trash runs its service twice; the next job waits for the second run.
+  void queuedTrashKeepsItsTurn(Pump& pump) {
+    Fixture fixture;
+    fixture.write("trashed");
+    fixture.write("beta");
+    Workspace workspace;
+    const auto trash = queuedTrash(workspace, fixture.at("trashed"));
+    const auto waiting = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"));
+    TEST_CHECK(waiting->queued());
+    pump.until([&] {
+      workspace.hub.update(workspace.window);
+      TEST_CHECK(
+          !waiting->started()
+          || trash->service<luciole::TrashService>().snapshot().status == luciole::TrashStatus::Finished
+      );
+      return waiting->started() && !waiting->running();
+    });
+    TEST_CHECK(fs::exists(fixture.root / "destination/beta"));
+  }
+  // The item is pinned when the move is queued, so a file that takes its name meanwhile is left alone.
+  void queuedTrashKeepsReplacement(Pump& pump) {
+    Fixture fixture;
+    fixture.write("notes");
+    Workspace workspace;
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto trash = queuedTrash(workspace, fixture.at("notes"));
+    const auto& service = trash->service<luciole::TrashService>();
+    pump.until([&] { return !service.busy(); });
+    workspace.hub.update(workspace.window);
+    TEST_CHECK(trash->queued() && service.canTrash());
+    fs::rename(fixture.root / "notes", fixture.root / "old");
+    fixture.write("notes");
+    resolveSkip(*parked);
+    pump.until([&] {
+      workspace.hub.update(workspace.window);
+      return !trash->pending();
+    });
+    const auto& result = service.snapshot().results.front();
+    TEST_CHECK(result.outcome == luciole::TrashOutcome::Failed);
+    TEST_CHECK(result.error && result.error->kind == luciole::FileErrorKind::Changed);
+    TEST_CHECK(fs::exists(fixture.root / "notes") && fs::exists(fixture.root / "old"));
+  }
+  void queuedTrashCancels(Pump& pump) {
+    Fixture fixture;
+    fixture.write("keep");
+    Workspace workspace;
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto trash = queuedTrash(workspace, fixture.at("keep"));
+    unsigned completions = 0;
+    trash->whenFinished([&](OperationJob& done) {
+      ++completions;
+      TEST_CHECK(done.service<luciole::TrashService>().snapshot().status == luciole::TrashStatus::Cancelled);
+    });
+    pump.until([&] { return !trash->running(); });
+    TEST_CHECK(trash->queued() && workspace.hub.cancelActivity(trash->id()) && !trash->pending());
+    workspace.hub.update(workspace.window);
+    TEST_CHECK(completions == 1);
+
+    // A failed preparation reports at once instead of waiting for a turn it cannot use.
+    const auto missing = queuedTrash(workspace, fixture.at("missing"));
+    pump.until([&] { return !missing->running(); });
+    TEST_CHECK(!missing->pending() && parked->conflict());
+    TEST_CHECK(std::ranges::any_of(workspace.hub.activities(), [&](const luciole::JobActivity& item) {
+      return item.id == missing->id() && item.finished && item.state == ActivityState::Failed;
+    }));
+    resolveSkip(*parked);
+    pump.until([&] { return !parked->running(); });
+    workspace.hub.update(workspace.window);
+    TEST_CHECK(completions == 1 && fs::exists(fixture.root / "keep"));
+  }
+  // D-Bus activation shuts the hub down on the first pass, before the request opens a window.
+  void queueRunsAfterShutdown(Pump& pump) {
+    Fixture fixture;
+    fixture.write("beta");
+    fixture.write("gamma");
+    Workspace workspace;
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto dropped = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"));
+    unsigned idleCalls = 0;
+    dropped->whenIdle([&](OperationJob&) { ++idleCalls; });
+    workspace.hub.shutdown();
+    pump.until([&] { return !parked->running(); });
+    TEST_CHECK(idleCalls == 1 && !dropped->pending() && !dropped->started());
+    const auto later = queuedTransfer(workspace, {fixture.at("gamma")}, fixture.at("destination"));
+    TEST_CHECK(later->started());
+    pump.until([&] { return !later->running(); });
+    TEST_CHECK(fs::exists(fixture.root / "destination/gamma") && !fs::exists(fixture.root / "destination/beta"));
+  }
+  void queuedJobHasNoResult(Pump& pump) {
+    Fixture fixture;
+    fixture.write("beta");
+    Workspace workspace;
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto waiting = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("destination"));
+    TEST_CHECK(!waiting->takeResult());
+    resolveSkip(*parked);
+    pump.until([&] { return waiting->started() && !waiting->running(); });
+    TEST_CHECK(waiting->takeResult() && !waiting->takeResult());
+  }
+  void failedTransferKeepsRetry(Pump& pump) {
+    Fixture fixture;
+    fixture.write("beta");
+    fs::create_directory(fixture.root / "second");
+    Workspace workspace;
+    auto failing = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto id = failing->id();
+    const auto next = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("second"));
+    // A changed destination identity forces failure for both root and ordinary users.
+    fs::rename(fixture.root / "destination", fixture.root / "held");
+    fs::create_directory(fixture.root / "destination");
+    answer(*failing, luciole::TransferConflictChoice::Replace);
+    failing.reset();
+    pump.until([&] { return next->started() && !next->running(); });
+    workspace.hub.update(workspace.window);
+    const auto retryable = [&] {
+      return std::ranges::any_of(workspace.hub.activities(), [&](const luciole::JobActivity& item) {
+        return item.id == id && item.canRetry;
+      });
+    };
+    TEST_CHECK(retryable());
+    // Clearing its row lets the job go.
+    workspace.hub.clearFinishedActivities();
+    workspace.hub.update(workspace.window);
+    TEST_CHECK(!workspace.hub.find(id));
+  }
+  void driveRemovalWaitsForQueue(Pump& pump) {
+    Fixture fixture;
+    fixture.write("beta");
+    fs::create_directory(fixture.root / "drive");
+    fs::create_directory(fixture.root / "other-drive");
+    Workspace workspace;
+    const auto parked = parkedFirst(pump, fixture, workspace, "alpha");
+    const auto waiting = queuedTransfer(workspace, {fixture.at("beta")}, fixture.at("drive"));
+    const auto refused = [&](const std::string& root) {
+      std::optional<std::optional<luciole::FileError>> reply;
+      workspace.hub.prepareDriveRemoval(fixture.at(root), [&](auto error) { reply = std::move(error); });
+      TEST_CHECK(reply.has_value());
+      return reply->has_value();
+    };
+    TEST_CHECK(refused("drive") && !refused("other-drive"));
+    TEST_CHECK(workspace.hub.cancelActivity(waiting->id()) && !refused("drive"));
+    resolveSkip(*parked);
+    pump.until([&] { return !parked->running(); });
+  }
+  void queuedSerialDispatch(Pump& pump) {
     // FIFO: B waits queued behind parked A, then runs only after A finishes.
     {
       Fixture fixture;
@@ -1998,6 +2203,16 @@ int main(int argc, char** argv) {
   transferLifecycle(pump);
   conflictCancelAndRehome(pump);
   queuedSerialDispatch(pump);
+  queuePerPage(pump);
+  queueWaitsForUnqueuedJob(pump);
+  queueWaitsForUndo(pump);
+  queuedTrashKeepsItsTurn(pump);
+  queuedTrashKeepsReplacement(pump);
+  queuedTrashCancels(pump);
+  queueRunsAfterShutdown(pump);
+  queuedJobHasNoResult(pump);
+  failedTransferKeepsRetry(pump);
+  driveRemovalWaitsForQueue(pump);
   historyAndInspection(pump);
   cancelledArchive(pump);
   meteredArchiveActivity(pump);

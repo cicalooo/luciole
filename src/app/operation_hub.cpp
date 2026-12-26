@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <glib.h>
+#include <iterator>
 #include <limits>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -206,17 +208,28 @@ bool OperationJob::cancellable() const {
 }
 
 void OperationJob::cancel() {
-  if (m_queued && !m_started) {
-    // Never started: drop from dispatch consideration without touching the service. The queue pump
-    // re-fires the idle callback if it was registered after this cancel; exchange keeps it once-only.
-    m_queued = false;
-    m_cancelledQueued = true;
+  // A queued job that never ran has no run left to end; only a move to Trash has a preparation to drop.
+  if (std::exchange(m_queued, false) && !m_ran) {
     if (auto idle = std::exchange(m_idle, {})) {
       idle(*this);
     }
     return;
   }
   std::visit([](auto& service) { service->cancel(); }, m_service);
+}
+
+void OperationJob::describeQueued(
+    std::string title, std::vector<luciole::Location> sources, std::vector<luciole::Location> destinations
+) {
+  m_queuedTitle = std::move(title);
+  if (!sources.empty()) {
+    m_queuedItem = sources.front().displayName().value_or(sources.front().uri());
+    if (sources.size() > 1) {
+      m_queuedItem += " +" + std::to_string(sources.size() - 1);
+    }
+  }
+  m_queuedPlaces = std::move(sources);
+  std::ranges::move(destinations, std::back_inserter(m_queuedPlaces));
 }
 
 bool OperationJob::pausable() const {
@@ -310,74 +323,55 @@ std::shared_ptr<OperationJob> OperationHub::add(luciole::TabId page, OperationJo
   return job;
 }
 
-void OperationHub::enqueueQueued(const std::shared_ptr<OperationJob>& job) {
+void OperationHub::enqueue(const std::shared_ptr<OperationJob>& job) {
   job->m_queued = true;
-  if (!m_activeQueued && m_queue.empty() && !m_dispatching && !m_shuttingDown) {
-    if (!dispatchQueued(job)) {
-      failQueuedStart(*job);
-      pumpQueue();
+  startQueued();
+  if (job->m_queued) {
+    notify(m_routing.owner(job->id()), *job);
+    notifyActivity();
+  }
+}
+
+std::shared_ptr<OperationJob> OperationHub::nextQueued() const {
+  if (historyReplayBusy()) {
+    return nullptr;
+  }
+  std::set<luciole::TabId> held;
+  for (const auto& [id, job] : m_jobs) {
+    if (!job->m_queued && job->pending()) {
+      held.insert(m_routing.owner(id));
     }
+  }
+  for (const auto& [id, job] : m_jobs) {
+    const auto page = m_routing.owner(id);
+    // A page's first queued job keeps its place while it still prepares, so later ones never overtake it.
+    if (job->m_queued && attached(page) && held.insert(page).second && !job->running()) {
+      return job;
+    }
+  }
+  return nullptr;
+}
+
+void OperationHub::startQueued() {
+  // Starting a job re-enters changed() and enqueue(); the loop picks up what they add.
+  if (m_startingQueued) {
     return;
   }
-  m_queue.push_back(job);
-  notify(m_routing.owner(job->id()), *job);
-  notifyActivity();
-}
-
-// Marks the job active before the starter runs: it re-enters changed() synchronously.
-bool OperationHub::dispatchQueued(const std::shared_ptr<OperationJob>& job) {
-  job->m_started = true;
-  job->m_queued = false;
-  m_activeQueued = job;
-  m_dispatching = true;
-  const bool ok = job->m_starter && job->m_starter();
-  m_dispatching = false;
-  return ok;
-}
-
-void OperationHub::finishQueued(OperationJob& job) {
-  if (m_activeQueued && m_activeQueued.get() == &job) {
-    m_activeQueued.reset();
-  }
-}
-
-void OperationHub::failQueuedStart(OperationJob& job) {
-  job.m_startFailed = true;
-  finishQueued(job);
-  if (auto idle = std::exchange(job.m_idle, {})) {
-    idle(job);
-  }
-  notify(m_routing.owner(job.id()), job);
-  notifyActivity();
-}
-
-void OperationHub::pumpQueue() {
-  if (m_activeQueued || m_dispatching || m_shuttingDown) {
-    return;
-  }
-  while (!m_queue.empty()) {
-    auto job = m_queue.front();
-    m_queue.pop_front();
-    // Cancelled while queued, or a page-scoped job whose page left: never start it.
-    const auto origin = m_routing.origin(job->id());
-    const bool pageGone =
-        !m_routing.following(job->id()) && (m_routing.owner(job->id()) == 0 || (origin && !attached(origin->page)));
-    if (job->m_cancelledQueued || pageGone) {
-      job->m_queued = false;
-      job->m_cancelledQueued = true;
-      if (auto idle = std::exchange(job->m_idle, {})) {
-        idle(*job);
-      }
-      notify(m_routing.owner(job->id()), *job);
-      notifyActivity();
+  m_startingQueued = true;
+  while (const auto job = nextQueued()) {
+    job->m_queued = false;
+    job->m_started = true;
+    if (job->m_starter()) {
       continue;
     }
-    if (!dispatchQueued(job)) {
-      failQueuedStart(*job);
-      continue;
+    job->m_startFailed = true;
+    if (auto idle = std::exchange(job->m_idle, {})) {
+      idle(*job);
     }
-    break;
+    notify(m_routing.owner(job->id()), *job);
+    notifyActivity();
   }
+  m_startingQueued = false;
 }
 
 void OperationHub::changed(OperationJob& job) {
@@ -405,6 +399,10 @@ void OperationHub::changed(OperationJob& job) {
     job.m_resultTaken = false;
   } else if (std::exchange(job.m_running, false)) {
     finished = true;
+    if (job.m_queued && job.kind() == JobKind::Trash && !job.service<luciole::TrashService>().canTrash()) {
+      // The preparation failed, so nothing is left to wait for.
+      job.m_queued = false;
+    }
     mutated = std::exchange(job.m_mutationStarted, false);
     if (mutated
         && (job.kind() == JobKind::Rename
@@ -460,9 +458,8 @@ void OperationHub::changed(OperationJob& job) {
       notifyLocationsChanged(locations, job.kind() == JobKind::Permission);
     }
   }
-  if (finished && m_activeQueued && m_activeQueued.get() == &job && !m_dispatching) {
-    finishQueued(job);
-    pumpQueue();
+  if (finished) {
+    startQueued();
   }
 }
 
@@ -480,6 +477,11 @@ bool OperationHub::retained(const OperationJob& job) const {
   if (job.kind() != JobKind::Transfer || !job.ran()) {
     return false;
   }
+  // The next queued transfer starts at once, so a listed failure keeps its retry data beyond it.
+  if (job.service<luciole::TransferService>().retryable() > 0
+      && std::ranges::contains(m_finishedActivities, job.id(), &luciole::JobActivity::id)) {
+    return true;
+  }
   return newest(
              m_routing.owner(job.id()),
              [](const OperationJob& other) { return other.kind() == JobKind::Transfer && other.ran(); }
@@ -488,16 +490,6 @@ bool OperationHub::retained(const OperationJob& job) const {
 }
 
 void OperationHub::update(std::optional<luciole::WindowId> preferred) {
-  // Backstop for an active queued job that ended without a finished transition reaching changed().
-  if (m_activeQueued
-      && !m_dispatching
-      && m_activeQueued->ran()
-      && !m_activeQueued->running()
-      && !m_activeQueued->pending()) {
-    auto job = m_activeQueued;
-    finishQueued(*job);
-    pumpQueue();
-  }
   for (auto& error : luciole::CopyReceipt::takeCleanupErrors()) {
     luciole::JobActivity activity;
     activity.id = ++m_next;
@@ -538,16 +530,8 @@ void OperationHub::update(std::optional<luciole::WindowId> preferred) {
       job->cancel();
     }
   }
-  std::vector<std::shared_ptr<OperationJob>> prepared;
-  for (const auto& [id, job] : m_jobs) {
-    (void)id;
-    if (job->kind() == JobKind::Trash && job->service<luciole::TrashService>().canTrash()) {
-      prepared.push_back(job);
-    }
-  }
-  for (const auto& job : prepared) {
-    (void)job->service<luciole::TrashService>().trash();
-  }
+  // Covers what frees a queue without a run ending: a job changing page, a dismissed dialog, a history probe.
+  startQueued();
   std::vector<std::shared_ptr<OperationJob>> finished;
   for (const auto& [id, job] : m_jobs) {
     (void)id;
@@ -583,6 +567,16 @@ void OperationHub::leaveDrive(const luciole::Location& root) {
 void OperationHub::prepareDriveRemoval(
     const luciole::Location& root, std::function<void(std::optional<luciole::FileError>)> done
 ) {
+  // A queued job holds nothing open on the drive, so unmounting would succeed and leave it without its files.
+  if (std::ranges::any_of(m_jobs, [&](const auto& item) {
+        const OperationJob& job = *item.second;
+        return job.m_queued && std::ranges::any_of(job.m_queuedPlaces, [&](const luciole::Location& place) {
+                 return place == root || place.isInside(root);
+               });
+      })) {
+    done(luciole::FileError{luciole::FileErrorKind::Unavailable, i18n::tr("mounts.drive.in-use")});
+    return;
+  }
   // Never inspect mutable replay state or discard proofs while work is running or an editor is prepared.
   if (std::ranges::any_of(m_jobs, [](const auto& item) {
         const OperationJob& job = *item.second;
@@ -684,15 +678,13 @@ void OperationHub::shutdown(std::chrono::milliseconds cleanupTimeout) {
   // Release before draining: a receipt kept until hub destruction would postpone its retained-file cleanup past it.
   m_copyReceipt.reset();
   m_moveReceipt.reset();
-  m_shuttingDown = true;
-  for (auto& job : m_queue) {
-    job->m_queued = false;
-    job->m_cancelledQueued = true;
-    if (auto idle = std::exchange(job->m_idle, {})) {
-      idle(*job);
+  // Before stopping the running jobs, whose end would start the queued ones.
+  for (auto& [id, job] : m_jobs) {
+    (void)id;
+    if (job->m_queued) {
+      job->cancel();
     }
   }
-  m_queue.clear();
   for (auto& [id, job] : m_jobs) {
     (void)id;
     if (job->kind() == JobKind::Archive) {
