@@ -147,6 +147,10 @@ namespace {
     TEST_NEAR(*average, 0.4F, 0.001F);
     TEST_CHECK(!luciole::runningProgress(std::array{copying, activity(ActivityState::Working, false)}));
     TEST_CHECK(!luciole::runningProgress(std::array{done}));
+    auto queued = activity(ActivityState::Waiting, false);
+    queued.queued = true;
+    TEST_CHECK(luciole::runningProgress(std::array{copying, queued}) == copying.progress);
+    TEST_CHECK(!luciole::runningProgress(std::array{queued}));
   }
 
   void removableFlushActivity(Pump& pump) {
@@ -1588,7 +1592,12 @@ namespace {
       TEST_CHECK(!fs::exists(fixture.root / "destination/beta"));
       const auto activities = workspace.hub.activities();
       TEST_CHECK(std::ranges::any_of(activities, [](const luciole::JobActivity& item) {
-        return item.summary == "beta" && item.statusRight == "Queued" && !item.finished && item.canCancel;
+        return item.summary == "beta"
+            && item.statusRight == "Queued"
+            && item.queued
+            && item.state == ActivityState::Waiting
+            && !item.finished
+            && item.canCancel;
       }));
       resolveSkip(*a);
       pump.until([&] {

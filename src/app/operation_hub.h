@@ -175,9 +175,9 @@ public:
   // the job is queued (pending, not started). Each page runs its queued jobs one at a time in the order they were
   // made, and only while no other job of the page is pending and no Undo or Redo runs. A cancelled queued job never
   // starts, and shutdown cancels them all. `startFn` takes the service and returns its start result.
-  template <typename Service, typename StartFn, typename... Args>
-  std::shared_ptr<OperationJob> createQueued(luciole::TabId page, JobScope scope, StartFn&& startFn, Args&&... args) {
-    auto job = create<Service>(page, scope, std::forward<Args>(args)...);
+  template <typename Service, typename StartFn>
+  std::shared_ptr<OperationJob> createQueued(luciole::TabId page, JobScope scope, StartFn&& startFn) {
+    auto job = create<Service>(page, scope);
     enqueue<Service>(job, std::forward<StartFn>(startFn));
     return job;
   }
@@ -290,9 +290,9 @@ public:
   template <typename Service> std::shared_ptr<OperationJob> create(JobScope scope = JobScope::Follow) {
     return m_hub.create<Service>(m_page, scope);
   }
-  template <typename Service, typename StartFn, typename... Args>
-  std::shared_ptr<OperationJob> createQueued(JobScope scope, StartFn&& startFn, Args&&... args) {
-    return m_hub.createQueued<Service>(m_page, scope, std::forward<StartFn>(startFn), std::forward<Args>(args)...);
+  template <typename Service, typename StartFn>
+  std::shared_ptr<OperationJob> createQueued(JobScope scope, StartFn&& startFn) {
+    return m_hub.createQueued<Service>(m_page, scope, std::forward<StartFn>(startFn));
   }
   template <typename Service, typename StartFn>
   void enqueue(const std::shared_ptr<OperationJob>& job, StartFn&& startFn) {
